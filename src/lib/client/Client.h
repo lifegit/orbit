@@ -363,6 +363,8 @@ private:
   double m_screenUnlockRetryAt = 0; // no new token before then (after a try)
   std::shared_ptr<std::atomic<bool>> m_unlockAlive = std::make_shared<std::atomic<bool>>(true);
   uint32_t m_unlockAsyncSeq = 0;
+  bool m_unlockLoading = false; // Keychain password read in flight on background thread
+  bool m_unlockForLockScreen = false;
   EventQueueTimer *m_unlockTypeTimer = nullptr;
   double m_unlockTypeFrom = 0; // the display wakes first
   std::vector<KeyID> m_unlockKeys;

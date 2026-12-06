@@ -233,16 +233,45 @@ bool isSecureInputActive()
   return IsSecureEventInputEnabled();
 }
 
+namespace {
+
+std::atomic<int> s_keychainLoadInFlight{0};
+std::atomic<bool> s_cachedHasPassword{false};
+
+struct KeychainLoadGuard
+{
+  KeychainLoadGuard()
+  {
+    s_keychainLoadInFlight.fetch_add(1, std::memory_order_acq_rel);
+  }
+  ~KeychainLoadGuard()
+  {
+    s_keychainLoadInFlight.fetch_sub(1, std::memory_order_acq_rel);
+  }
+};
+
+} // namespace
+
 bool hasPassword()
 {
+  // macOS Security.framework serializes legacy Keychain queries with a
+  // process-wide mutex. If loadPassword() is blocked on a background thread
+  // showing a Keychain ACL prompt, calling SecItemCopyMatching here would
+  // freeze the main event loop (blocking all mouse/keyboard input).
+  if (s_keychainLoadInFlight.load(std::memory_order_acquire) > 0) {
+    return s_cachedHasPassword.load(std::memory_order_relaxed);
+  }
   // an attribute query: no access to the secret, so no Keychain prompt
   NSMutableDictionary *query = passwordQuery();
   query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
-  return SecItemCopyMatching((__bridge CFDictionaryRef)query, nullptr) == errSecSuccess;
+  const bool found = (SecItemCopyMatching((__bridge CFDictionaryRef)query, nullptr) == errSecSuccess);
+  s_cachedHasPassword.store(found, std::memory_order_relaxed);
+  return found;
 }
 
 bool loadPassword(std::string &password)
 {
+  KeychainLoadGuard guard;
   NSMutableDictionary *query = passwordQuery();
   query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
   query[(__bridge id)kSecReturnData] = @YES;
@@ -259,6 +288,7 @@ bool loadPassword(std::string &password)
     LOG_WARN("screen unlock: could not read the password from the Keychain: %s (%d)", message.UTF8String ?: "", status);
     return false;
   }
+  s_cachedHasPassword.store(true, std::memory_order_relaxed);
   NSData *data = CFBridgingRelease(result);
   password.assign(static_cast<const char *>(data.bytes), data.length);
   return !password.empty();

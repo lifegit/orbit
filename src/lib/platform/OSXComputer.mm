@@ -1980,7 +1980,14 @@ CGEventRef OSXComputer::handleCGInputEvent(CGEventTapProxy proxy, CGEventType ty
     }
     break;
   case kCGEventTapDisabledByUserInput:
-    LOG_ERR("quartz event tap was disabled by user input");
+    // Re-enable our event-tap if we still have accessibility permissions so
+    // system security dialogs cannot leave the server cursor/keyboard frozen.
+    if (computer->checkAXPermissions()) {
+      CGEventTapEnable(computer->m_eventTapPort, true);
+      LOG_WARN("quartz event tap was disabled by user input, re-enabling");
+    } else {
+      LOG_ERR("quartz event tap was disabled by user input");
+    }
     break;
   case NX_NULLEVENT:
     break;

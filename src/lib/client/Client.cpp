@@ -1505,8 +1505,8 @@ std::string newScreenUnlockToken()
 class UnlockPasswordData : public EventData
 {
 public:
-  UnlockPasswordData(uint32_t seq, bool forLockScreen, std::string password)
-      : m_seq(seq), m_forLockScreen(forLockScreen), m_password(std::move(password))
+  UnlockPasswordData(uint32_t seq, bool forLockScreen, bool ok, std::string password)
+      : m_seq(seq), m_forLockScreen(forLockScreen), m_ok(ok), m_password(std::move(password))
   {
   }
   ~UnlockPasswordData() override
@@ -1516,6 +1516,7 @@ public:
 
   uint32_t m_seq;
   bool m_forLockScreen;
+  bool m_ok;
   std::string m_password;
 };
 
@@ -1528,6 +1529,8 @@ void Client::setupScreenLock()
     return;
   }
   m_unlockAlive = std::make_shared<std::atomic<bool>>(true);
+  m_unlockLoading = false;
+  m_unlockForLockScreen = false;
   m_screenLockState = -1;
   m_screenUnlockRetryAt = 0;
   m_events->addHandler(EventTypes::ClientScreenUnlockPasswordReady, getEventTarget(), [this](const auto &e) {
@@ -1544,6 +1547,8 @@ void Client::cleanupScreenLock()
     m_unlockAlive->store(false);
   }
   ++m_unlockAsyncSeq;
+  m_unlockLoading = false;
+  m_unlockForLockScreen = false;
   m_events->removeHandler(EventTypes::ClientScreenUnlockPasswordReady, getEventTarget());
   stopUnlockTyping();
   if (m_screenLockTimer != nullptr) {
@@ -1558,7 +1563,7 @@ void Client::cleanupScreenLock()
 void Client::checkScreenLock()
 {
   auto *proxy = dynamic_cast<ServerProxy1_10 *>(m_server);
-  if (proxy == nullptr || m_unlockTypeTimer != nullptr) {
+  if (proxy == nullptr || m_unlockTypeTimer != nullptr || m_unlockLoading) {
     return;
   }
 
@@ -1603,6 +1608,11 @@ void Client::unlockScreen(const std::string &token)
   m_screenLockState = -1;
   m_screenUnlockRetryAt = Arch::time() + 5.0;
 
+  if (m_unlockLoading) {
+    LOG_DEBUG("screen unlock: password load already in progress");
+    return;
+  }
+
   if (forLockScreen && !m_computer->isScreenLocked()) {
     LOG_INFO("screen unlock: already unlocked");
     return;
@@ -1610,6 +1620,10 @@ void Client::unlockScreen(const std::string &token)
 
   // Load the Keychain password off the event loop thread so any macOS Keychain
   // ACL prompt can never stall heartbeats or mouse/keyboard input.
+  // Keep m_unlockLoading set until this thread finishes so checkScreenLock()
+  // does not call SecItemCopyMatching on the main thread (which would block on
+  // Security.framework's process-wide Keychain lock while the prompt is open).
+  m_unlockLoading = true;
   const uint32_t seq = ++m_unlockAsyncSeq;
   auto alive = m_unlockAlive;
   auto *computer = m_computer;
@@ -1617,13 +1631,19 @@ void Client::unlockScreen(const std::string &token)
   void *target = getEventTarget();
   std::thread([alive, computer, events, target, seq, forLockScreen]() {
     std::string password;
-    if (!computer->loadScreenUnlockPassword(password) || !alive->load()) {
+    const bool ok = computer->loadScreenUnlockPassword(password);
+    if (!alive->load()) {
       std::fill(password.begin(), password.end(), '\0');
       return;
     }
-    events->addEvent(
-        Event(EventTypes::ClientScreenUnlockPasswordReady, target, new UnlockPasswordData(seq, forLockScreen, std::move(password)))
-    );
+    if (!ok) {
+      std::fill(password.begin(), password.end(), '\0');
+      password.clear();
+    }
+    events->addEvent(Event(
+        EventTypes::ClientScreenUnlockPasswordReady, target,
+        new UnlockPasswordData(seq, forLockScreen, ok, std::move(password))
+    ));
   }).detach();
 }
 
@@ -1633,11 +1653,17 @@ void Client::handleUnlockPasswordReady(const Event &event)
   if (data == nullptr || data->m_seq != m_unlockAsyncSeq) {
     return;
   }
+  m_unlockLoading = false;
+  m_screenUnlockRetryAt = Arch::time() + 5.0;
+  if (!data->m_ok) {
+    return;
+  }
   if (data->m_forLockScreen && !m_computer->isScreenLocked()) {
     LOG_INFO("screen unlock: already unlocked");
     return;
   }
   stopUnlockTyping();
+  m_unlockForLockScreen = data->m_forLockScreen;
   for (const auto c : QString::fromStdString(data->m_password).toUcs4()) {
     m_unlockKeys.push_back(static_cast<KeyID>(c));
   }
@@ -1660,6 +1686,12 @@ void Client::typeUnlockKey()
 {
   if (Arch::time() < m_unlockTypeFrom) {
     // the lock screen is not showing its password field yet
+    return;
+  }
+  if (m_unlockKeyIndex == 0 && !m_unlockForLockScreen && !m_computer->isSecureInputActive()) {
+    // the password prompt was dismissed (e.g. while answering a Keychain ACL dialog)
+    LOG_INFO("screen unlock: password prompt is no longer active, skipping password typing");
+    stopUnlockTyping();
     return;
   }
   if (m_unlockKeyIndex >= m_unlockKeys.size()) {
