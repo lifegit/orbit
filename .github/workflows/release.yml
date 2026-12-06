@@ -1,0 +1,140 @@
+name: Release macOS
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build macOS (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: macos-15
+          - arch: x86_64
+            runner: macos-15-intel
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Qt 6.8.3 (x86_64 prebuilt)
+        if: matrix.arch == 'x86_64'
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          host: 'mac'
+          target: 'desktop'
+          arch: 'clang_64'
+
+      - name: Install dependencies (arm64)
+        if: matrix.arch == 'arm64'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+        run: |
+          brew install ninja qtbase qtsvg qttools qttranslations openssl@3 zstd
+
+      - name: Ensure build tools and libraries (x86_64)
+        if: matrix.arch == 'x86_64'
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: 1
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: 1
+        run: |
+          for pkg in ninja openssl@3 zstd; do
+            if ! brew list "$pkg" >/dev/null 2>&1; then
+              brew install "$pkg"
+            fi
+          done
+
+      - name: Configure
+        run: |
+          BREW_PREFIX="$(brew --prefix)"
+          OPENSSL_PREFIX="$(brew --prefix openssl@3)"
+
+          if [ "${{ matrix.arch }}" = "x86_64" ]; then
+            QT_DIR="${QT_ROOT_DIR}"
+            cmake -S . -B build -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_OSX_ARCHITECTURES=x86_64 \
+              -DCMAKE_PREFIX_PATH="${QT_DIR};${BREW_PREFIX}" \
+              -DQt6LinguistTools_DIR="${QT_DIR}/lib/cmake/Qt6LinguistTools" \
+              -D_QT_QM_FILE="${QT_DIR}/translations/qtbase_en.qm" \
+              -DOPENSSL_ROOT_DIR="${OPENSSL_PREFIX}" \
+              -DBUILD_TESTS=OFF
+          else
+            QTBASE_PREFIX="$(brew --prefix qtbase)"
+            QTTOOLS_PREFIX="$(brew --prefix qttools)"
+            QTSVG_PREFIX="$(brew --prefix qtsvg)"
+            cmake -S . -B build -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_OSX_ARCHITECTURES=arm64 \
+              -DCMAKE_PREFIX_PATH="${QTBASE_PREFIX};${QTTOOLS_PREFIX};${QTSVG_PREFIX};${BREW_PREFIX}" \
+              -DQt6LinguistTools_DIR="${QTTOOLS_PREFIX}/lib/cmake/Qt6LinguistTools" \
+              -D_QT_QM_FILE="${BREW_PREFIX}/share/qt/translations/qtbase_en.qm" \
+              -DOPENSSL_ROOT_DIR="${OPENSSL_PREFIX}" \
+              -DBUILD_TESTS=OFF
+          fi
+
+      - name: Build
+        run: cmake --build build
+
+      - name: Package (Ad-hoc signed)
+        run: tools/filedrag/package-macos.sh --dev build dist "-"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: orbit-macos-${{ matrix.arch }}
+          path: dist/Orbit-macos-${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: sha256sum Orbit-macos-*.zip > SHA256SUMS
+
+      - name: Create Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cat <<'EOF' > release-notes.md
+          ### macOS Installation (Ad-hoc Signed)
+
+          Download the archive for your Mac architecture (`arm64` for Apple Silicon, `x86_64` for Intel), unzip `Orbit.app` into `/Applications`, and run once in Terminal to clear the macOS Gatekeeper quarantine attribute:
+
+          ```bash
+          xattr -cr /Applications/Orbit.app
+          ```
+          EOF
+
+          gh release create "$TAG" \
+            release-assets/Orbit-macos-arm64.zip \
+            release-assets/Orbit-macos-x86_64.zip \
+            release-assets/SHA256SUMS \
+            --verify-tag \
+            --title "Orbit $TAG" \
+            --notes-file release-notes.md \
+            --generate-notes

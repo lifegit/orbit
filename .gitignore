@@ -1,0 +1,21 @@
+# Local build and packaging output
+/build/
+/build-*/
+/dist/
+/dist-*/
+/dist*.log
+/package/
+/package-*/
+/package*.log
+/Orbit-*.zip
+/CMakeUserPresets.json
+CMakeFiles/
+CMakeCache.txt
+compile_commands.json
+
+# macOS and local IDE files
+.DS_Store
+*.xcuserstate
+xcuserdata/
+.idea/
+.vscode/

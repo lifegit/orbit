@@ -1,0 +1,93 @@
+/*
+ * Deskflow -- mouse and keyboard sharing utility
+ * SPDX-FileCopyrightText: (C) 2025 - 2026 Deskflow Developers
+ * SPDX-License-Identifier: GPL-2.0-only WITH LicenseRef-OpenSSL-Exception
+ */
+
+#pragma once
+
+#include <QHostAddress>
+#include <QList>
+#include <QObject>
+
+#ifdef Q_OS_MACOS
+#include <SystemConfiguration/SystemConfiguration.h>
+#endif
+
+class QTimer;
+namespace deskflow::gui {
+
+/**
+ * @brief Monitor network activity changes and provide IP address updates
+ *
+ * The NetworkMonitor class monitors IP address changes
+ * It emits signals when the network configuration changes.
+ */
+class NetworkMonitor : public QObject
+{
+  Q_OBJECT
+
+public:
+  /**
+   * @brief Construct a new NetworkMonitor object
+   * @param parent Parent QObject
+   */
+  explicit NetworkMonitor(QObject *parent = nullptr);
+
+  /**
+   * @brief Destroy the NetworkMonitor object
+   */
+  ~NetworkMonitor() override;
+
+  /**
+   * @brief Start network monitoring
+   * @param intervalMs Check interval in milliseconds, default 3000ms (3 seconds)
+   */
+  void startMonitoring(int intervalMs = 3000);
+
+  /**
+   * @brief Stop network monitoring
+   */
+  void stopMonitoring();
+
+  /**
+   * @brief Get list of all available IP addresses (excluding loopback addresses)
+   * @return IP address list
+   */
+  static QStringList validAddresses();
+
+  /**
+   * @brief Check if a network interface is virtual
+   * @param interfaceName Network interface name
+   * @return true if it's a virtual interface
+   */
+  static bool isVirtualInterface(const QString &interfaceName);
+
+Q_SIGNALS:
+  /**
+   * @brief Emitted when IP addresses change
+   * @param addresses New IP address list
+   */
+  void ipAddressesChanged(const QStringList &addresses);
+  void networkTopologyChanged();
+
+private:
+  void setIpAddresses(const QStringList &newAddresses);
+
+  /**
+   * @brief Update current network status
+   */
+  void updateNetworkState();
+
+#ifdef Q_OS_MACOS
+  bool subscribeToNetworkChanges();
+  SCDynamicStoreRef m_networkStore = nullptr;
+  CFRunLoopSourceRef m_networkSource = nullptr;
+#endif
+
+  QTimer *m_checkTimer;        ///< Timer for periodic network checks
+  QStringList m_lastAddresses; ///< Last known IP addresses
+  bool m_isMonitoring = false; ///< Flag indicating if monitoring is active
+};
+
+} // namespace deskflow::gui
