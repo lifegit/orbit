@@ -48,6 +48,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPointer>
 #include <QSaveFile>
 #include <QSignalBlocker>
 #include <QStandardItemModel>
@@ -3401,7 +3402,17 @@ void MainWindow::sendPanelState()
       {QStringLiteral("host"), host},
   };
 #ifdef Q_OS_MACOS
-  client[QStringLiteral("screenUnlock")] = screenunlock::hasPassword();
+  QPointer<MainWindow> self(this);
+  client[QStringLiteral("screenUnlock")] = screenunlock::hasPassword([self](bool) {
+    QMetaObject::invokeMethod(
+        qApp,
+        [self]() {
+          if (self)
+            self->updatePanel();
+        },
+        Qt::QueuedConnection
+    );
+  });
   if (!m_screenUnlockError.isEmpty())
     client[QStringLiteral("screenUnlockError")] = m_screenUnlockError;
 #endif
@@ -3559,15 +3570,35 @@ void MainWindow::handlePanelAction(const QString &name, const QJsonObject &argum
 #ifdef Q_OS_MACOS
   } else if (name == QStringLiteral("setScreenUnlockPassword")) {
     // the client types it into its lock screen after Touch ID on the server
-    QString error;
     auto password = arguments.value(QStringLiteral("password")).toString();
-    m_screenUnlockError = screenunlock::storePassword(password, error) ? QString() : error;
+    QPointer<MainWindow> self(this);
+    screenunlock::storePasswordAsync(password, [self](bool ok, const QString &error) {
+      QMetaObject::invokeMethod(
+          qApp,
+          [self, ok, error]() {
+            if (!self)
+              return;
+            self->m_screenUnlockError = ok ? QString() : error;
+            self->updatePanel();
+          },
+          Qt::QueuedConnection
+      );
+    });
     password.fill(QChar(u'\0'));
-    updatePanel();
   } else if (name == QStringLiteral("removeScreenUnlockPassword")) {
-    screenunlock::removePassword();
-    m_screenUnlockError.clear();
-    updatePanel();
+    QPointer<MainWindow> self(this);
+    screenunlock::removePasswordAsync([self]() {
+      QMetaObject::invokeMethod(
+          qApp,
+          [self]() {
+            if (!self)
+              return;
+            self->m_screenUnlockError.clear();
+            self->updatePanel();
+          },
+          Qt::QueuedConnection
+      );
+    });
 #endif
   } else if (name == QStringLiteral("restart")) {
     resetCore();

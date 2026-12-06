@@ -14,6 +14,9 @@
 #import <OpenDirectory/OpenDirectory.h>
 #import <Security/Security.h>
 
+#include <atomic>
+#include <memory>
+
 namespace deskflow::gui::screenunlock {
 
 namespace {
@@ -67,16 +70,24 @@ SecAccessRef newAccess()
 #pragma clang diagnostic pop
 }
 
-} // namespace
+dispatch_queue_t keychainQueue()
+{
+  static dispatch_queue_t queue =
+      dispatch_queue_create("io.github.lifegit.orbit.gui.screen-unlock-keychain", DISPATCH_QUEUE_SERIAL);
+  return queue;
+}
 
-bool hasPassword()
+std::atomic<bool> s_cachedHasPassword{false};
+std::atomic<bool> s_hasPasswordRefreshInFlight{false};
+
+bool queryHasPasswordSync()
 {
   NSMutableDictionary *query = passwordQuery();
   query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
   return SecItemCopyMatching((__bridge CFDictionaryRef)query, nullptr) == errSecSuccess;
 }
 
-bool storePassword(const QString &password, QString &error)
+bool storePasswordSync(const QString &password, QString &error)
 {
   NSString *text = password.toNSString();
   if (text.length == 0) {
@@ -87,7 +98,7 @@ bool storePassword(const QString &password, QString &error)
     return false;
   }
 
-  removePassword();
+  SecItemDelete((__bridge CFDictionaryRef)passwordQuery());
   SecAccessRef access = newAccess();
   NSMutableDictionary *item = passwordQuery();
   item[(__bridge id)kSecAttrLabel] = @"Orbit screen unlock";
@@ -105,9 +116,57 @@ bool storePassword(const QString &password, QString &error)
   return true;
 }
 
-void removePassword()
+} // namespace
+
+bool hasPassword(std::function<void(bool)> onChanged)
 {
-  SecItemDelete((__bridge CFDictionaryRef)passwordQuery());
+  const bool cached = s_cachedHasPassword.load(std::memory_order_acquire);
+  if (!s_hasPasswordRefreshInFlight.exchange(true, std::memory_order_acq_rel)) {
+    auto notify = std::move(onChanged);
+    dispatch_async(keychainQueue(), ^{
+      const bool found = queryHasPasswordSync();
+      const bool previous = s_cachedHasPassword.exchange(found, std::memory_order_acq_rel);
+      s_hasPasswordRefreshInFlight.store(false, std::memory_order_release);
+      if (found != previous && notify) {
+        notify(found);
+      }
+    });
+  }
+  return cached;
+}
+
+void storePasswordAsync(
+    const QString &password, std::function<void(bool success, const QString &error)> callback
+)
+{
+  auto secret = std::make_shared<QString>(password);
+  secret->detach();
+  auto done = std::move(callback);
+  dispatch_async(keychainQueue(), ^{
+    QString error;
+    const bool ok = storePasswordSync(*secret, error);
+    secret->fill(QChar(u'\0'));
+    if (ok) {
+      s_cachedHasPassword.store(true, std::memory_order_release);
+    } else {
+      s_cachedHasPassword.store(queryHasPasswordSync(), std::memory_order_release);
+    }
+    if (done) {
+      done(ok, error);
+    }
+  });
+}
+
+void removePasswordAsync(std::function<void()> callback)
+{
+  auto done = std::move(callback);
+  dispatch_async(keychainQueue(), ^{
+    SecItemDelete((__bridge CFDictionaryRef)passwordQuery());
+    s_cachedHasPassword.store(false, std::memory_order_release);
+    if (done) {
+      done();
+    }
+  });
 }
 
 } // namespace deskflow::gui::screenunlock

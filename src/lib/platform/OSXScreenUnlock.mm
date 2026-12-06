@@ -34,6 +34,7 @@ NSMutableDictionary *passwordQuery()
 }
 
 std::atomic<uint32_t> s_lastRequest{0};
+std::atomic<uint32_t> s_activeAuthRequest{0};
 
 // main queue only: the request on screen, its context and its panel
 uint32_t s_request = 0;
@@ -138,54 +139,68 @@ uint32_t authenticate(
     const std::string &reason, std::function<void(uint32_t request, bool success)> reply, uint32_t request
 )
 {
-  // only to know now whether Touch ID can be asked; the panel's context is
-  // made on the main thread with the panel
-  LAContext *probe = [[LAContext alloc] init];
-  NSError *error = nil;
-  if (![probe canEvaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics error:&error]) {
-    LOG_INFO("screen unlock: Touch ID unavailable: %s", error.localizedDescription.UTF8String);
-    return 0;
-  }
-
   if (request == 0) {
     request = nextRequest();
   }
+  s_activeAuthRequest.store(request, std::memory_order_release);
 
   NSString *text = [NSString stringWithUTF8String:reason.c_str()] ?: @"unlock a client";
-  // AppKit and the context live on the main thread; this queue is serial, so
-  // a later cancel or request always comes after this one
-  dispatch_async(dispatch_get_main_queue(), ^{
-    [s_context invalidate];
-    closePanel();
-
-    LAContext *context = [[LAContext alloc] init];
-    // Touch ID only: no "Use Password" button
-    context.localizedFallbackTitle = @"";
-    s_request = request;
-    s_context = context;
-    if (@available(macOS 12.0, *)) {
-      NSString *title = [NSString stringWithFormat:@"Touch ID to %@", text];
-      s_panel = newTouchIdPanel(context, title);
+  // Run canEvaluatePolicy off the event-loop thread so XPC to coreauthd can
+  // never stall mouse/keyboard forwarding on the server.
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    if (s_activeAuthRequest.load(std::memory_order_acquire) != request) {
+      return;
     }
 
-    [context evaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics
-            localizedReason:text
-                      reply:^(BOOL success, NSError *evaluateError) {
-                        if (!success) {
-                          LOG_DEBUG(
-                              "screen unlock: Touch ID: %s",
-                              evaluateError.localizedDescription.UTF8String ?: "failed"
-                          );
-                        }
-                        dispatch_async(dispatch_get_main_queue(), ^{
-                          if (s_request == request) {
-                            s_request = 0;
-                            s_context = nil;
-                            closePanel();
+    LAContext *probe = [[LAContext alloc] init];
+    NSError *error = nil;
+    if (![probe canEvaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics error:&error]) {
+      LOG_INFO("screen unlock: Touch ID unavailable: %s", error.localizedDescription.UTF8String);
+      if (s_activeAuthRequest.load(std::memory_order_acquire) == request) {
+        reply(request, false);
+      }
+      return;
+    }
+
+    // AppKit and the context live on the main thread; this queue is serial, so
+    // a later cancel or request always comes after this one
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (s_activeAuthRequest.load(std::memory_order_acquire) != request) {
+        return;
+      }
+
+      [s_context invalidate];
+      closePanel();
+
+      LAContext *context = [[LAContext alloc] init];
+      // Touch ID only: no "Use Password" button
+      context.localizedFallbackTitle = @"";
+      s_request = request;
+      s_context = context;
+      if (@available(macOS 12.0, *)) {
+        NSString *title = [NSString stringWithFormat:@"Touch ID to %@", text];
+        s_panel = newTouchIdPanel(context, title);
+      }
+
+      [context evaluatePolicy:LAPolicyDeviceOwnerAuthenticationWithBiometrics
+              localizedReason:text
+                        reply:^(BOOL success, NSError *evaluateError) {
+                          if (!success) {
+                            LOG_DEBUG(
+                                "screen unlock: Touch ID: %s",
+                                evaluateError.localizedDescription.UTF8String ?: "failed"
+                            );
                           }
-                        });
-                        reply(request, success);
-                      }];
+                          dispatch_async(dispatch_get_main_queue(), ^{
+                            if (s_request == request) {
+                              s_request = 0;
+                              s_context = nil;
+                              closePanel();
+                            }
+                          });
+                          reply(request, success);
+                        }];
+    });
   });
   return request;
 }
@@ -201,6 +216,7 @@ uint32_t nextRequest()
 
 void cancelAuthentication()
 {
+  s_activeAuthRequest.store(0, std::memory_order_release);
   dispatch_async(dispatch_get_main_queue(), ^{
     s_request = 0;
     [s_context invalidate];
@@ -237,6 +253,13 @@ namespace {
 
 std::atomic<int> s_keychainLoadInFlight{0};
 std::atomic<bool> s_cachedHasPassword{false};
+std::atomic<bool> s_hasPasswordRefreshInFlight{false};
+
+dispatch_queue_t keychainProbeQueue()
+{
+  static dispatch_queue_t queue = dispatch_queue_create("io.github.lifegit.orbit.keychain-probe", DISPATCH_QUEUE_SERIAL);
+  return queue;
+}
 
 struct KeychainLoadGuard
 {
@@ -254,19 +277,26 @@ struct KeychainLoadGuard
 
 bool hasPassword()
 {
-  // macOS Security.framework serializes legacy Keychain queries with a
-  // process-wide mutex. If loadPassword() is blocked on a background thread
-  // showing a Keychain ACL prompt, calling SecItemCopyMatching here would
-  // freeze the main event loop (blocking all mouse/keyboard input).
-  if (s_keychainLoadInFlight.load(std::memory_order_acquire) > 0) {
-    return s_cachedHasPassword.load(std::memory_order_relaxed);
+  // Never call SecItemCopyMatching on the event-loop thread: macOS
+  // Security.framework serializes legacy Keychain access with a process-wide
+  // mutex, so any concurrent Keychain prompt or securityd stall would freeze
+  // mouse/keyboard forwarding. Return the cached state immediately and refresh
+  // asynchronously on a dedicated serial queue.
+  const bool cached = s_cachedHasPassword.load(std::memory_order_acquire);
+  if (s_keychainLoadInFlight.load(std::memory_order_acquire) == 0 &&
+      !s_hasPasswordRefreshInFlight.exchange(true, std::memory_order_acq_rel)) {
+    dispatch_async(keychainProbeQueue(), ^{
+      if (s_keychainLoadInFlight.load(std::memory_order_acquire) == 0) {
+        // an attribute query: no access to the secret, so no Keychain prompt
+        NSMutableDictionary *query = passwordQuery();
+        query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
+        const bool found = (SecItemCopyMatching((__bridge CFDictionaryRef)query, nullptr) == errSecSuccess);
+        s_cachedHasPassword.store(found, std::memory_order_release);
+      }
+      s_hasPasswordRefreshInFlight.store(false, std::memory_order_release);
+    });
   }
-  // an attribute query: no access to the secret, so no Keychain prompt
-  NSMutableDictionary *query = passwordQuery();
-  query[(__bridge id)kSecMatchLimit] = (__bridge id)kSecMatchLimitOne;
-  const bool found = (SecItemCopyMatching((__bridge CFDictionaryRef)query, nullptr) == errSecSuccess);
-  s_cachedHasPassword.store(found, std::memory_order_relaxed);
-  return found;
+  return cached;
 }
 
 bool loadPassword(std::string &password)
