@@ -27,8 +27,9 @@
 #endif
 
 #include <QApplication>
+#include <QDir>
 #include <QFileInfo>
-#include <QSharedMemory>
+#include <QLockFile>
 #include <QTextStream>
 #include <QThread>
 
@@ -105,16 +106,11 @@ int main(int argc, char **argv)
   }
 
   // Before we check any more args we need to check for a duplicate process.
-  // Create a shared memory segment with a unique key
-  // This is to prevent a new instance from running if one is already running
-  QSharedMemory sharedMemory(kCoreBinName);
-
-  // Attempt to attach first and detach in order to clean up stale shm chunks
-  // This can happen if the previous instance was killed or crashed
-  if (sharedMemory.attach())
-    sharedMemory.detach();
-
-  if (!sharedMemory.create(1) && parser.singleInstanceOnly()) {
+  // Use QLockFile instead of QSharedMemory so a SIGKILL during startup/shutdown
+  // can never leave a SysV QSystemSemaphore permanently locked in the kernel.
+  QLockFile instanceLock(QDir::tempPath() + QStringLiteral("/%1.lock").arg(kCoreBinName));
+  instanceLock.setStaleLockTime(0);
+  if (!instanceLock.tryLock(0) && parser.singleInstanceOnly()) {
     LOG_WARN("an instance of %s core is already running", kAppName);
     return s_exitDuplicate;
   }

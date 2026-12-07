@@ -264,6 +264,7 @@ private:
   bool m_awdlDisconnectExpired = false;
   int m_routeProbeBackoffMs = 4000;
   QElapsedTimer m_lastRouteRestartTime;
+  QElapsedTimer m_lastBrowserRefreshTime;
   QString m_dataChannelEndpoint;
   QTimer *m_routeChangeTimer = nullptr;
   bool m_routeChangePending = false;

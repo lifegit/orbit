@@ -20,9 +20,10 @@
 
 #include <QApplication>
 #include <QCommandLineParser>
+#include <QDir>
 #include <QLocalSocket>
+#include <QLockFile>
 #include <QMessageBox>
-#include <QSharedMemory>
 
 #if defined(Q_OS_MACOS)
 #include <Carbon/Carbon.h>
@@ -104,17 +105,11 @@ int main(int argc, char *argv[])
   }
 
   const auto shmId = QStringLiteral("%1-gui").arg(kAppId);
-  // Create a shared memory segment with a unique key
-  // This is to prevent a new instance from running if one is already running
-  QSharedMemory sharedMemory(shmId);
-
-  // Attempt to attach first and detach in order to clean up stale shm chunks
-  // This can happen if the previous instance was killed or crashed
-  if (sharedMemory.attach())
-    sharedMemory.detach();
-
-  // If we can create 1 byte of SHM we are the only instance
-  if (!sharedMemory.create(1)) {
+  // Use QLockFile instead of QSharedMemory so an unclean exit cannot leave a
+  // SysV QSystemSemaphore permanently deadlocked on macOS/Unix.
+  QLockFile instanceLock(QDir::tempPath() + QStringLiteral("/%1.lock").arg(shmId));
+  instanceLock.setStaleLockTime(0);
+  if (!instanceLock.tryLock(0)) {
     // Ping the running instance to have it show itself
     QLocalSocket socket;
     socket.connectToServer(shmId, QLocalSocket::ReadOnly);

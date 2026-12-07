@@ -15,6 +15,7 @@
 #include <QTimer>
 
 #include <algorithm>
+#include <functional>
 #include <mutex>
 
 #include <arpa/inet.h>
@@ -248,12 +249,16 @@ bool Server::matchesFingerprint(const QByteArray &sha256) const
 class Handle
 {
 public:
-  explicit Handle(DNSServiceRef ref) : m_ref(ref)
+  explicit Handle(DNSServiceRef ref, std::function<void()> onError = {}) : m_ref(ref)
   {
     m_notifier = new QSocketNotifier(DNSServiceRefSockFD(ref), QSocketNotifier::Read);
-    QObject::connect(m_notifier, &QSocketNotifier::activated, m_notifier, [ref] {
-      if (const auto error = DNSServiceProcessResult(ref); error != kDNSServiceErr_NoError)
+    QObject::connect(m_notifier, &QSocketNotifier::activated, m_notifier, [notifier = m_notifier, ref, onError = std::move(onError)] {
+      if (const auto error = DNSServiceProcessResult(ref); error != kDNSServiceErr_NoError) {
         qWarning() << "bonjour: processing a result failed, error" << error;
+        notifier->setEnabled(false);
+        if (onError)
+          onError();
+      }
     });
   }
 
@@ -451,11 +456,21 @@ struct BrowserCallbacks
 
 Browser::Browser(QObject *parent) : QObject(parent)
 {
+  m_reconnectTimer = new QTimer(this);
+  m_reconnectTimer->setSingleShot(true);
+  connect(m_reconnectTimer, &QTimer::timeout, this, [this] {
+    if (!m_browse)
+      return;
+    stop();
+    start();
+  });
 }
 
 Browser::~Browser()
 {
   // Avoid emitting serversChanged() while the parent MainWindow may already be tearing down its UI.
+  if (m_reconnectTimer)
+    m_reconnectTimer->stop();
   m_awdlBrowse.reset();
   m_browse.reset();
   m_entries.clear();
@@ -473,19 +488,29 @@ void Browser::start()
     qWarning() << "bonjour: could not browse for servers, error" << error;
     return;
   }
-  m_browse = std::make_unique<Handle>(ref);
+  m_browse = std::make_unique<Handle>(ref, [this] { scheduleReconnect(); });
   if (m_awdlEnabled)
     startAwdlBrowse();
 }
 
 void Browser::stop()
 {
+  if (m_reconnectTimer)
+    m_reconnectTimer->stop();
   m_awdlBrowse.reset();
   m_browse.reset();
   if (!m_entries.empty()) {
     m_entries.clear();
     Q_EMIT serversChanged();
   }
+}
+
+void Browser::scheduleReconnect()
+{
+  if (!m_browse || !m_reconnectTimer || m_reconnectTimer->isActive())
+    return;
+  qWarning("bonjour: scheduling browser restart after mDNS error");
+  m_reconnectTimer->start(1000);
 }
 
 void Browser::setAwdlEnabled(bool enabled)
@@ -514,7 +539,7 @@ void Browser::startAwdlBrowse()
     qWarning() << "bonjour: could not browse AWDL servers, error" << error;
     return;
   }
-  m_awdlBrowse = std::make_unique<Handle>(ref);
+  m_awdlBrowse = std::make_unique<Handle>(ref, [this] { scheduleReconnect(); });
   qInfo("bonjour: enabled on-demand AWDL browsing");
 #endif
 }
@@ -588,7 +613,7 @@ void Browser::serviceFound(const QString &name, quint32 interfaceIndex, const QS
     entry->context = {this, name, interfaceIndex};
     entry->server.name = name;
   }
-  if (entry->resolved || entry->resolve)
+  if (entry->resolve)
     return;
 
   DNSServiceRef ref = nullptr;
@@ -628,6 +653,7 @@ void Browser::resolved(
   if (it == m_entries.end())
     return;
   auto &entry = *it->second;
+  const bool hostChanged = (entry.server.host != host);
   entry.server.host = host;
   entry.server.port = port;
   entry.server.controlPort = controlPort;
@@ -641,22 +667,28 @@ void Browser::resolved(
       found->second->resolve.reset();
   });
 
-  // Resolve routes on this interface (including scoped IPv6 on AWDL and Thunderbolt Bridge).
+  if (hostChanged || !entry.addressQuery) {
+    if (hostChanged) {
+      entry.addressInterfaces.clear();
+      entry.server.addresses.clear();
+    }
+    // Resolve routes on this interface (including scoped IPv6 on AWDL and Thunderbolt Bridge).
 #ifdef Q_OS_MACOS
-  constexpr auto protocols = kDNSServiceProtocol_IPv4 | kDNSServiceProtocol_IPv6;
-  const DNSServiceFlags addrFlags = isAwdlInterface(interfaceIndex) ? kDiscoveryFlags : 0;
-  const uint32_t addrInterface = isAwdlInterface(interfaceIndex) ? interfaceIndex : kDNSServiceInterfaceIndexAny;
+    constexpr auto protocols = kDNSServiceProtocol_IPv4 | kDNSServiceProtocol_IPv6;
+    const DNSServiceFlags addrFlags = isAwdlInterface(interfaceIndex) ? kDiscoveryFlags : 0;
+    const uint32_t addrInterface = isAwdlInterface(interfaceIndex) ? interfaceIndex : kDNSServiceInterfaceIndexAny;
 #else
-  constexpr auto protocols = kDNSServiceProtocol_IPv4;
-  constexpr DNSServiceFlags addrFlags = 0;
-  constexpr uint32_t addrInterface = kDNSServiceInterfaceIndexAny;
+    constexpr auto protocols = kDNSServiceProtocol_IPv4;
+    constexpr DNSServiceFlags addrFlags = 0;
+    constexpr uint32_t addrInterface = kDNSServiceInterfaceIndexAny;
 #endif
-  DNSServiceRef ref = nullptr;
-  if (DNSServiceGetAddrInfo(
-          &ref, addrFlags, addrInterface, protocols, host.toUtf8().constData(),
-          BrowserCallbacks::addressed, &entry.context
-      ) == kDNSServiceErr_NoError) {
-    entry.addressQuery = std::make_unique<Handle>(ref);
+    DNSServiceRef ref = nullptr;
+    if (DNSServiceGetAddrInfo(
+            &ref, addrFlags, addrInterface, protocols, host.toUtf8().constData(),
+            BrowserCallbacks::addressed, &entry.context
+        ) == kDNSServiceErr_NoError) {
+      entry.addressQuery = std::make_unique<Handle>(ref);
+    }
   }
 
   Q_EMIT serversChanged();

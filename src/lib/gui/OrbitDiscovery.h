@@ -13,6 +13,8 @@
 #include <map>
 #include <memory>
 
+class QTimer;
+
 //! Finding Orbit servers on the local network with Bonjour (DNS-SD)
 /*!
 A computer running Orbit as server advertises an "_orbit._tcp" service named
@@ -120,9 +122,11 @@ private:
 
   void startAwdlBrowse();
   void stopAwdlBrowse();
+  void scheduleReconnect();
 
   std::unique_ptr<Handle> m_browse;
   std::unique_ptr<Handle> m_awdlBrowse;
+  QTimer *m_reconnectTimer = nullptr;
   bool m_awdlEnabled = true;
   std::map<std::pair<QString, quint32>, std::unique_ptr<Entry>> m_entries;
 

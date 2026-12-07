@@ -858,6 +858,7 @@ void MainWindow::connectSlots()
       }
     }
 
+    m_lastBrowserRefreshTime.restart();
     m_browser->stop();
     m_browser->start();
 
@@ -908,6 +909,7 @@ void MainWindow::onSystemWake()
   m_awdlDisconnectExpired = false;
 
   if (m_browser && m_browser->isActive()) {
+    m_lastBrowserRefreshTime.restart();
     m_browser->stop();
     m_browser->start();
   }
@@ -2884,6 +2886,13 @@ void MainWindow::probeServerRoutes()
   if (!m_routeFingerprint.isValid() || (connected && peerAddress.isNull())) {
     return;
   }
+  if (!connected && tcpAddresses.isEmpty() && m_browser && m_browser->isActive() &&
+      (!m_lastBrowserRefreshTime.isValid() || m_lastBrowserRefreshTime.hasExpired(30'000))) {
+    m_lastBrowserRefreshTime.restart();
+    qInfo("bonjour: no TCP routes visible while disconnected; refreshing browser");
+    m_browser->stop();
+    m_browser->start();
+  }
   // When disconnected and no peer is visible on Bonjour or Bluetooth, stay idle
   // (zero timer wakeups) until networkTopologyChanged / serversChanged / Bluetooth
   // wakes m_routeChangeTimer.
@@ -2996,12 +3005,19 @@ void MainWindow::probeServerRoutes()
     return;
   }
   if (candidateAvailable) {
-    // Avoid restarting orbit-core back-to-back for the same endpoint while it is
-    // still finishing a fresh TLS handshake (< 3s since last switch/start).
-    if (bestEndpoint == currentEndpoint && m_lastRouteRestartTime.isValid() && !m_lastRouteRestartTime.hasExpired(3000)) {
-      return;
+    const bool sameEndpoint = (bestEndpoint == currentEndpoint && bestEndpoint == m_routeEndpoint);
+    if (sameEndpoint) {
+      // Avoid thrash-restarting orbit-core on the same endpoint while it is
+      // already trying to connect. Only break out of orbit-core's internal
+      // reconnect backoff when the route just became newly available (after a
+      // 3s guard) or after a longer cooldown (30s).
+      const qint64 minRestartMs = newlyAvailable.contains(bestEndpoint) ? 3000 : 30'000;
+      if (m_lastRouteRestartTime.isValid() && !m_lastRouteRestartTime.hasExpired(minRestartMs)) {
+        return;
+      }
+    } else {
+      m_routeProbeBackoffMs = 4000;
     }
-    m_routeProbeBackoffMs = 4000;
     m_routeEndpoint = bestEndpoint;
     m_lastRouteRestartTime.restart();
     qInfo().noquote() << "switching Orbit connection to" << m_routeEndpoint;
